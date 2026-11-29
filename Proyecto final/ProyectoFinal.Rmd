@@ -1,5 +1,5 @@
 ---
-title: "Proyecto final"
+title: "Análisis de pobreza"
 author: "cris, andré, job, sofi"
 date: "2026-11-22"
 output: html_document
@@ -13,6 +13,7 @@ library(ggplot2)
 library(sf)
 library(scales)
 library(forcats)
+library(treemapify)
 #Para mapas
 library(leaflet)
 library(rnaturalearth)
@@ -28,8 +29,32 @@ ext_raw <- read.csv(
   "https://ourworldindata.org/grapher/share-of-population-in-extreme-poverty.csv?v=1&csvType=full&useColumnShortNames=false",
   check.names = FALSE
 )
+# MPI armonizado en el tiempo (HOT): varias encuestas por país, comparables entre sí.
+# (El archivo "multidimensional-poverty-index-mpi" solo trae la última encuesta de
+# cada país, así que no sirve para ver cambios en el tiempo.)
 mpi_raw <- read.csv(
+  "https://ourworldindata.org/grapher/multidimensional-poverty-index-mpi-hot.csv?v=1&csvType=full&useColumnShortNames=false",
+  check.names = FALSE
+)
+# Este archivo no trae la región: se toma la de OWID del archivo de pobreza extrema
+region_owid <- ext_raw |>
+  filter(Code != "", `World region according to OWID` != "") |>
+  distinct(Code, `World region according to OWID`) |>
+  distinct(Code, .keep_all = TRUE)
+mpi_raw <- mpi_raw |>
+  filter(!is.na(`Multidimensional Poverty Index (MPI)`)) |>
+  left_join(region_owid, by = "Code") |>
+  mutate(`World region according to OWID` =
+           coalesce(`World region according to OWID`, ""))
+# MPI de la última encuesta de cada país (un valor por país, incluye región).
+# Se usa en los treemaps y para completar el mapa de coropletas.
+mpi_ultima_raw <- read.csv(
   "https://ourworldindata.org/grapher/multidimensional-poverty-index-mpi.csv?v=1&csvType=full&useColumnShortNames=false",
+  check.names = FALSE
+)
+# % de la población con carencia en cada uno de los 10 indicadores del MPI
+dep_raw <- read.csv(
+  "https://ourworldindata.org/grapher/share-of-population-deprived-by-multidimensional-poverty-indicators.csv?v=1&csvType=full&useColumnShortNames=false",
   check.names = FALSE
 )
 mundo <- rnaturalearth::ne_countries(scale = "medium", returnclass = "sf")
@@ -70,7 +95,7 @@ mpi <- mpi_raw |>
             region = first(region), .groups = "drop")
 ```
 
-# Cuadro de mando: datos y gráficas del análisis exploratorio
+# Resumen descriptivo de los indicadores de pobreza
 
 Se replica la misma limpieza de AnalisisExploratorio.Rmd: filas con dato de
 pobreza, sin agregados (sin código, OWID_WRL) y con región asignada.
@@ -108,8 +133,13 @@ serie_mundial <- ext_raw |>
          Year <= anio_ultimo_obs) |>
   transmute(anio = Year, pobreza = `Share of population in poverty ($3 a day)`)
 
-# Cruce MPI / pobreza extrema
+# Cruce MPI / pobreza extrema (encuesta MPI más reciente de cada país,
+# dentro de los mismos años observados que la pobreza extrema)
 comparacion <- mpi_raw |>
+  filter(Year <= anio_ultimo_obs) |>
+  group_by(Code) |>
+  slice_max(Year, n = 1, with_ties = FALSE) |>
+  ungroup() |>
   transmute(codigo = Code, anio_mpi = Year,
             mpi = `Multidimensional Poverty Index (MPI)`,
             region_mpi = `World region according to OWID`) |>
@@ -123,23 +153,13 @@ etiquetas_region <- setNames(regiones_es[conteo_region$region], conteo_region$re
 
 fuente_pip <- "Fuente: Elaboración propia con datos de Banco Mundial PIP, procesado por Our World in Data"
 
-# Títulos de las cajas: se calculan con los mismos datos que dibujan las gráficas
-pct_baja <- round(100 * mean(ultimo$pobreza < 10))
-tit_hist <- "Conteo de porcentaje de países en pobreza extrema"
+# Títulos descriptivos de las gráficas del resumen
+tit_hist <- "Distribución de pobreza extrema por país"
+tit_box <- "Pobreza extrema por región"
 
-reg_max <- ultimo |>
-  group_by(region) |>
-  summarise(mediana = median(pobreza), .groups = "drop") |>
-  slice_max(mediana, n = 1, with_ties = FALSE)
-med_resto <- median(ultimo$pobreza[ultimo$region != reg_max$region])
-tit_box <- paste(regiones_es[[reg_max$region]], "tiene la mayor cantidad de países en pobreza extrema")
+tit_mundial <- "Pobreza extrema mundial por año"
 
-ini_m <- serie_mundial[which.min(serie_mundial$anio), ]
-fin_m <- serie_mundial[which.max(serie_mundial$anio), ]
-tit_mundial <- "Pobreza extrema a la baja"
-
-r_mpi <- cor(comparacion$mpi, comparacion$pobreza, use = "complete.obs")
-tit_mpi <- "Pobreza extrema y multidimensional por país"
+tit_mpi <- "Relación entre pobreza extrema y MPI"
 
 # Tema común: letra grande y sin título dentro de la gráfica
 # (el título va en el encabezado de cada caja, así nunca se corta ni se encima).
@@ -190,7 +210,8 @@ g_mpi <- function(seleccion = NULL) {
     labs(x = "Índice de Pobreza Multidimensional (0 a 1)",
          y = "% de la población en pobreza extrema", color = NULL) +
     tema_cm +
-    theme(legend.position = "top")
+    theme(legend.position = "top",
+          axis.title.y = element_text(size = 9, margin = margin(r = 3)))
 
   # Resaltar el punto seleccionado
   if (!is.null(seleccion) && nrow(seleccion) == 1) {
@@ -224,7 +245,7 @@ g_mpi <- function(seleccion = NULL) {
 
 ```
 
-# Pobreza en el mundo y por continente: mapas + regresión
+# Mapa mundial y relación entre pobreza extrema y MPI
 
 Paleta secuencial de morados con intervalos fijos (claro = poca pobreza,
 oscuro = mucha; gris = sin dato). Los mapas se consultan **por año límite**:
@@ -244,12 +265,29 @@ serie_mon <- ext_raw |>
 serie_mpi <- mpi_raw |>
   transmute(adm0_a3 = Code, anio = Year,
             valor = `Multidimensional Poverty Index (MPI)` * 100) |>
-  filter(!is.na(valor), adm0_a3 != "") |>
+  filter(!is.na(valor), adm0_a3 != "", anio <= anio_ultimo_obs) |>
   group_by(adm0_a3, anio) |>
   summarise(valor = mean(valor), .groups = "drop")
 
+# Serie del mapa de coropletas: la armonizada más el valor de la última encuesta
+# (archivo de un solo valor) cuando el país no está en la armonizada o cuando esa
+# encuesta es más reciente que la última armonizada. El mapa de cambio porcentual
+# sigue usando solo serie_mpi, para no mezclar valores no comparables en el tiempo.
+ultimo_armonizado <- serie_mpi |>
+  group_by(adm0_a3) |>
+  summarise(anio_max = max(anio), .groups = "drop")
+serie_mpi_mapa <- mpi_ultima_raw |>
+  transmute(adm0_a3 = Code, anio = Year,
+            valor = `Multidimensional Poverty Index (MPI)` * 100) |>
+  filter(!is.na(valor), adm0_a3 != "", anio <= anio_ultimo_obs) |>
+  left_join(ultimo_armonizado, by = "adm0_a3") |>
+  filter(is.na(anio_max) | anio > anio_max) |>
+  select(-anio_max) |>
+  bind_rows(serie_mpi) |>
+  arrange(adm0_a3, anio)
+
 rango_mon <- range(serie_mon$anio)
-rango_mpi <- range(serie_mpi$anio)
+rango_mpi <- range(serie_mpi_mapa$anio)
 
 # Para la comparación se ofrecen todos los años con valores observados en la fuente.
 serie_mon_cambio <- ext_raw |>
@@ -259,11 +297,13 @@ serie_mon_cambio <- ext_raw |>
   group_by(adm0_a3, anio) |>
   summarise(valor = mean(valor), .groups = "drop")
 rango_mon_cambio <- c(1990, min(2023, max(serie_mon_cambio$anio)))
-rango_mpi_cambio <- c(max(2014, min(serie_mpi$anio)), min(2024, max(serie_mpi$anio)))
+# El MPI usa los mismos años que la pobreza extrema, dentro de los años con encuesta
+rango_mpi_cambio <- c(max(rango_mon_cambio[1], min(serie_mpi$anio)),
+                      min(rango_mon_cambio[2], max(serie_mpi$anio)))
 
 # Los selectores de año empiezan en 1990. Los datos no se recortan: un país
 # cuyo último dato sea anterior a 1990 sigue mostrándolo (con su año en la ficha).
-# El MPI conserva su propio inicio (sus encuestas empiezan en 2014).
+# El MPI conserva su propio inicio (sus encuestas armonizadas empiezan en 2001).
 anio_inicio <- 1990
 rango_mon_mapa <- c(max(anio_inicio, rango_mon[1]), rango_mon[2])
 rango_mpi_mapa <- c(max(anio_inicio, rango_mpi[1]), rango_mpi[2])
@@ -295,7 +335,7 @@ dato_al_anio <- function(serie, anio_sel) {
 # para un mismo país pueden ser distintos.
 datos_anio <- function(anio_sel) {
   mon <- dato_al_anio(serie_mon, anio_sel)
-  mpi <- dato_al_anio(serie_mpi, anio_sel)
+  mpi <- dato_al_anio(serie_mpi_mapa, anio_sel)
 
   d <- mundo_geo
   d$anio_sel <- anio_sel
@@ -334,23 +374,37 @@ datos_cambio <- function(tipo, anio_base, anio_objetivo) {
                             NA_real_),
            popup_cambio = sprintf(
              paste0("<b>%s</b><br/>%s<br/>Año base: %s (%s)<br/>",
-                    "Año objetivo: %s (%s)<br/>Cambio: %s"),
+                    "Año objetivo: %s (%s)<br/>Cambio relativo: %s<br/>Clase de color: %s"),
              name_en,
              ifelse(tipo == "mon", "Pobreza extrema", "MPI × 100"),
              ifelse(is.na(valor_base), "sin dato", paste0(round(valor_base, 2), "%")),
              ifelse(is.na(anio_base_real), "—", anio_base_real),
              ifelse(is.na(valor_objetivo), "sin dato", paste0(round(valor_objetivo, 2), "%")),
              ifelse(is.na(anio_objetivo_real), "—", anio_objetivo_real),
-             ifelse(is.na(cambio), "no calculable", paste0(round(cambio, 1), "%")))
+             ifelse(is.na(cambio), "no calculable", paste0(round(cambio, 1), "%")),
+             ifelse(is.na(cambio), "sin dato calculable",
+                    as.character(clasificar_cambio(cambio, tipo))))
     )
 }
 
-# Seis intervalos fijos mantienen la lectura comparable entre selecciones.
+# Intervalos fijos para que la lectura sea comparable entre selecciones.
+# Pobreza extrema: seis intervalos.
 clases_cambio <- c("< -50%", "-50% a -20%", "-20% a 20%",
                    "20% a 50%", "50% a 100%", "≥ 100%")
-clasificar_cambio <- function(x) {
-  cut(x, breaks = c(-Inf, -50, -20, 20, 50, 100, Inf),
-      labels = clases_cambio, right = FALSE, include.lowest = TRUE)
+# MPI: casi todos los países bajan (de la primera a la última encuesta, el
+# percentil 10 es -74% y el 90 es -11%; solo 3 suben), así que los cortes
+# separan bien las reducciones y dejan un solo intervalo para los aumentos.
+clases_cambio_mpi <- c("< -60%", "-60% a -40%", "-40% a -20%",
+                       "-20% a 0%", "≥ 0% (aumento)")
+clases_de <- function(tipo) if (tipo == "mpi") clases_cambio_mpi else clases_cambio
+clasificar_cambio <- function(x, tipo = "mon") {
+  if (tipo == "mpi") {
+    cut(x, breaks = c(-Inf, -60, -40, -20, 0, Inf),
+        labels = clases_cambio_mpi, right = FALSE, include.lowest = TRUE)
+  } else {
+    cut(x, breaks = c(-Inf, -50, -20, 20, 50, 100, Inf),
+        labels = clases_cambio, right = FALSE, include.lowest = TRUE)
+  }
 }
 
 # ---- Etiquetas (hover del mapa) y fichas (clic) ----
@@ -366,15 +420,15 @@ textos_mapa <- function(d) {
                 format(round(d$pop_est), big.mark = ",", scientific = FALSE))
   list(
     etiqueta = lapply(
-      sprintf("<strong>%s</strong><br/>Pobreza monetaria: %s<br/>Pobreza multidimensional: %s",
+      sprintf("<strong>%s</strong><br/>Pobreza extrema: %s<br/>Pobreza multidimensional (MPI): %s",
               d$name_en, mon, mpi),
       htmltools::HTML),
     # ficha que se abre al seleccionar el país (clic en el mapa o en la gráfica)
     popup = sprintf(
       paste0("<div style='min-width:210px'>",
              "<h4 style='margin:0 0 6px 0'>%s</h4>",
-             "<b>Pobreza monetaria (3 USD/día):</b> %s<br/>",
-             "<b>Pobreza multidimensional:</b> %s<br/>",
+             "<b>Pobreza extrema (3 USD/día):</b> %s<br/>",
+             "<b>Pobreza multidimensional (MPI):</b> %s<br/>",
              "<b>Población (est.):</b> %s<br/>",
              "<small style='color:#777'>Último dato observado hasta %s</small></div>"),
       d$name_en, mon, mpi, pob, d$anio_sel)
@@ -385,7 +439,7 @@ textos_mapa <- function(d) {
 # Los cortes son los mismos en todos los años y en las dos secciones de mapas,
 # para poder comparar la evolución. Se eligieron con la distribución país-año
 # desde 1990:
-#  - Pobreza monetaria: mediana 2.6%, p75 17%, p90 44%, máximo 95%.
+#  - Pobreza extrema: mediana 2.6%, p75 17%, p90 44%, máximo 95%.
 #  - MPI x 100: mediana 3.8, p75 22, p90 34, máximo 52.
 # Los primeros cortes (1, 3, 10) son iguales en los dos indicadores. Los cortes
 # altos siguen el rango de cada uno (el MPI casi nunca pasa de 50).
@@ -410,7 +464,7 @@ resaltado <- highlightOptions(weight = 2, color = "#333333", bringToFront = TRUE
 leyenda_mapa <- function(mapa, tipo) {
   if (tipo == "mon") {
     addLegend(mapa, pal = pal_mon, values = c(0, 100, NA), opacity = 0.9,
-              title = "Pobreza monetaria (%)", na.label = "Sin dato",
+              title = "Pobreza extrema (%)", na.label = "Sin dato",
               labFormat = labelFormat(between = " – "),
               position = "bottomleft")
   } else {
@@ -506,6 +560,8 @@ cont_disp <- names(regiones_es)[names(regiones_es) %in% cont_disp]
 continentes <- setNames(cont_disp, ifelse(cont_disp == "North America",
                                           "Norteamérica (con Centroamérica y el Caribe)",
                                           regiones_es[cont_disp]))
+# "World" = todos los países (vista mundial dentro de la misma sección)
+continentes <- c("Mundo" = "World", continentes)
 
 # Encuadre de cada continente con el territorio principal de sus países.
 # Se ignoran islas pequeñas (< 1 millón de hab.) y países enormes que cruzan
@@ -523,14 +579,18 @@ encuadre_continente <- function(cont) {
     lng2 = max(cajas$xmax[usar]), lat2 = max(cajas$ymax[usar]))
 }
 encuadres_cont <- lapply(setNames(cont_disp, cont_disp), encuadre_continente)
+# Mundo: NULL hace que mapa_base() use la vista mundial por defecto
+encuadres_cont["World"] <- list(NULL)
 
 # ---- Gráfica de dispersión (regresión) ----
 # Mínimo de países para calcular la recta y su intervalo de confianza
 min_paises_reg <- 5
 
-# Ejes fijos del mapa mundial para que la gráfica no "salte" al cambiar de año
-lim_x <- c(0, ceiling(max(serie_mon$valor)))
-lim_y <- c(0, ceiling(max(serie_mpi$valor)))
+# Ejes fijos del mundo para que la gráfica no "salte" al cambiar de año.
+# Se agrega espacio sobre el valor máximo para que los puntos en 1 o 100% no
+# queden pegados al borde del panel.
+lim_x <- c(0, max(1, max(serie_mpi_mapa$valor / 100, na.rm = TRUE) * 1.08))
+lim_y <- c(0, max(100, max(serie_mon$valor, na.rm = TRUE) * 1.08))
 
 # base   = países con las dos medidas vigentes en el año elegido (sin geometría)
 # codigo = país seleccionado (código ISO) o NULL
@@ -540,8 +600,8 @@ grafica_correlacion <- function(codigo, base, anio, lim_x = NULL, lim_y = NULL,
   sel <- if (is.null(codigo)) base[0, ] else filter(base, adm0_a3 == codigo)
   n <- nrow(base)
 
-  if (is.null(lim_x)) lim_x <- c(0, max(5, 1.08 * max(base$pobreza_mon, 0)))
-  if (is.null(lim_y)) lim_y <- c(0, max(5, 1.08 * max(base$pobreza_mpi, 0)))
+  if (is.null(lim_x)) lim_x <- c(0, max(0.05, 1.08 * max(base$mpi, 0)))
+  if (is.null(lim_y)) lim_y <- c(0, max(5, 1.08 * max(base$pobreza_mon, 0)))
 
   subtitulo <-
     if (n == 0) {
@@ -559,11 +619,10 @@ grafica_correlacion <- function(codigo, base, anio, lim_x = NULL, lim_y = NULL,
     }
 
   nota_r <- if (n >= min_paises_reg) {
-    sprintf("n = %d países, r = %.2f (correlación, no causalidad).\n", n,
-            cor(base$pobreza_mon, base$pobreza_mpi))
+    sprintf("r = %.2f\n", cor(base$pobreza_mon, base$pobreza_mpi))
   } else ""
 
-  p <- ggplot(base, aes(x = pobreza_mon, y = pobreza_mpi))
+  p <- ggplot(base, aes(x = mpi, y = pobreza_mon))
 
   if (n >= min_paises_reg) {
     p <- p + geom_smooth(method = "lm", formula = y ~ x, se = TRUE,
@@ -582,11 +641,9 @@ grafica_correlacion <- function(codigo, base, anio, lim_x = NULL, lim_y = NULL,
                fontface = "bold", vjust = -0.9, linewidth = 0, alpha = 0.85) +
     coord_cartesian(xlim = lim_x, ylim = lim_y, clip = "off") +
     labs(subtitle = subtitulo,
-         x = "% de la población en pobreza extrema",
-         y = "Índice de pobreza multidimensional (%)",
-         caption = paste0(nota_r,
-                          "Último dato observado de cada indicador hasta ", anio, ";\n",
-                          "los dos pueden ser de años distintos. Fuente: Our World in Data.")) +
+         x = "Índice de Pobreza Multidimensional (0 a 1)",
+         y = "% de la población en pobreza extrema",
+         caption = sub("\n$", "", nota_r)) +
     theme_minimal(base_size = 14) +
     theme(plot.subtitle = element_text(color = "grey30"),
           plot.caption = element_text(color = "grey50"),
@@ -596,7 +653,7 @@ grafica_correlacion <- function(codigo, base, anio, lim_x = NULL, lim_y = NULL,
 # ---- Tooltip (hover) de las gráficas de dispersión ----
 # Texto del tooltip; mpi en escala 0 a 1 (índice)
 texto_tooltip <- function(nombre, mon, anio_mon, mpi, anio_mpi) {
-  sprintf("<b>%s</b><br/>Pobreza monetaria: %.1f%% (%s)<br/>MPI: %.3f (%s)",
+  sprintf("<b>%s</b><br/>Pobreza extrema: %.1f%% (%s)<br/>MPI: %.3f (%s)",
           htmltools::htmlEscape(nombre), mon, anio_mon, mpi, anio_mpi)
 }
 
@@ -654,6 +711,123 @@ datos_slope_continentes <- function(anio_base, anio_objetivo) {
 }
 ```
 
+# Treemaps de pobreza extrema y multidimensional por región
+
+```{r}
+pob_2018 <- ext_raw |>
+  filter(Year == 2018, `World region according to OWID` != "") |>
+  transmute(Code, Entity, Population,
+            pobreza = `Share of population in poverty ($3 a day)`,
+            region  = regiones_es[`World region according to OWID`])
+
+# Texto blanco sobre mosaicos oscuros y negro sobre mosaicos claros
+# (con la paleta clara = poco, oscura = mucho, el texto blanco fijo no se leía)
+# oscuro_alto = TRUE si en la paleta los valores altos son los oscuros (magma invertida);
+# FALSE si los oscuros son los bajos (viridis normal)
+color_texto <- function(x, trans = identity, umbral = 0.45, oscuro_alto = TRUE) {
+  z <- trans(x)
+  z <- (z - min(z, na.rm = TRUE)) / (max(z, na.rm = TRUE) - min(z, na.rm = TRUE))
+  if (oscuro_alto) ifelse(z > umbral, "white", "black")
+  else             ifelse(z < 1 - umbral, "white", "black")
+}
+
+# 1) Tamaño = % de pobreza extrema, color = PIB per cápita
+tm_extrema <- mundo |>
+  st_drop_geometry() |>
+  filter(adm0_a3 != "ATA") |>
+  select(adm0_a3, gdp_md, pop_est) |>
+  inner_join(pob_2018, by = c("adm0_a3" = "Code")) |>
+  mutate(pib_pc = gdp_md * 1e6 / pop_est) |>
+  filter(pib_pc > 0, pobreza > 0) |>
+  mutate(txt = color_texto(pib_pc, trans = log10, oscuro_alto = FALSE))
+
+# 2) Tamaño = índice de pobreza multidimensional (MPI),
+#    color = carencia en una de sus tres dimensiones.
+#    Cada dimensión es el promedio del % de población con carencia en sus indicadores
+#    (dentro de cada dimensión del MPI los indicadores pesan lo mismo).
+dimensiones_mpi <- list(
+  salud     = c("Nutrition", "Child mortality"),
+  educacion = c("School attendance", "Years of schooling"),
+  vida      = c("Cooking fuel", "Sanitation", "Drinking water",
+                "Electricity", "Housing", "Assets")
+)
+dep_dim <- dep_raw |>
+  transmute(
+    Code, Year,
+    salud     = rowMeans(pick(all_of(dimensiones_mpi$salud)),     na.rm = TRUE),
+    educacion = rowMeans(pick(all_of(dimensiones_mpi$educacion)), na.rm = TRUE),
+    vida      = rowMeans(pick(all_of(dimensiones_mpi$vida)),      na.rm = TRUE)
+  )
+
+# Se usa el archivo de la última encuesta de cada país (un valor por país):
+# las carencias por indicador corresponden a esas mismas encuestas
+# (por eso no se puede fijar 2018 como en pobreza extrema).
+tm_mf <- mpi_ultima_raw |>
+  filter(!is.na(Code), Code != "") |>
+  transmute(Entity, Code, Year,
+            pobreza = `Multidimensional Poverty Index (MPI)`,
+            region  = regiones_es[`World region according to OWID`]) |>
+  inner_join(dep_dim, by = c("Code", "Year")) |>
+  filter(pobreza > 0)
+
+nombres_dim <- c(salud = "salud", educacion = "educación", vida = "nivel de vida")
+indicadores_dim <- c(
+  salud = "nutrición y mortalidad infantil",
+  educacion = "asistencia escolar y años de escolaridad",
+  vida = "combustible, saneamiento, agua, electricidad, vivienda y bienes"
+)
+
+# Capas comunes a los dos treemaps
+capas_treemap <- list(
+  geom_treemap(color = "grey55", size = 0.3),
+  geom_treemap_subgroup_border(color = "grey15", size = 2),
+  geom_treemap_subgroup_text(place = "center", grow = TRUE, alpha = 0.2,
+                             color = "black", fontface = "italic", min.size = 0),
+  # el color del texto sale de la columna txt (ver aes de cada gráfica)
+  geom_treemap_text(place = "topleft", reflow = TRUE,
+                    min.size = 6, padding.x = grid::unit(1.5, "mm"),
+                    padding.y = grid::unit(1.5, "mm")),
+  scale_colour_identity(),
+  theme(legend.position = "bottom",
+        legend.key.width = unit(2.5, "cm"),
+        legend.key.height = unit(0.35, "cm"),
+        legend.title = element_text(vjust = 0.8),
+        plot.title = element_text(face = "bold", size = 16),
+        plot.caption = element_text(color = "grey50"))
+)
+
+graficar_treemap <- function(tipo) {
+  if (tipo == "extrema") {
+    # Escala logarítmica: el PIB per cápita va de cientos a decenas de miles de USD
+    ggplot(tm_extrema, aes(area = pobreza, fill = pib_pc, colour = txt,
+                           label = Entity, subgroup = region)) +
+      capas_treemap +
+      scale_fill_viridis_c(option = "viridis", trans = "log10",
+                           labels = scales::label_dollar(),
+                           name = "PIB per cápita (USD, escala log)") +
+      labs(title = "Pobreza extrema por región (2018)",
+           subtitle = "Métricas: área = % de la población en pobreza extrema; color = PIB per cápita (USD, escala logarítmica).",
+           caption = "Fuente: Elaboración propia con datos de Our World in Data y Natural Earth")
+  } else {
+    # tipo es "salud", "educacion" o "vida"
+    d <- tm_mf |>
+      mutate(carencia = .data[[tipo]]) |>
+      filter(!is.na(carencia)) |>
+      mutate(txt = color_texto(carencia))
+    ggplot(d, aes(area = pobreza, fill = carencia, colour = txt,
+                  label = Entity, subgroup = region)) +
+      capas_treemap +
+      scale_fill_viridis_c(option = "magma", direction = -1, limits = c(0, 100),
+                           name = "% promedio de la población\ncon carencia en la dimensión") +
+      labs(title = paste("Pobreza multidimensional por región, coloreada por carencias en",
+                         nombres_dim[[tipo]]),
+           subtitle = paste0("Métricas consideradas: ", indicadores_dim[[tipo]],
+                             ". Área: índice MPI (0 a 1). Color: promedio de población con carencia en esa dimensión."),
+           caption = "Fuente: Elaboración propia con datos de Our World in Data (OPHI/UNDP)")
+  }
+}
+```
+
 # Aplicación shiny
 
 ```{r}
@@ -671,9 +845,18 @@ datos_slope_continentes <- function(anio_base, anio_objetivo) {
   # Caja con encabezado (título) y pie (fuente) para el cuadro de mando
   # El argumento click permite añadir interactividad (y hover = TRUE el tooltip)
   caja_cm <- function(titulo, id, pie = fuente_pip, click = NULL, hover = FALSE) {
-    grafica <- if (hover) grafica_con_hover(id, "360px", click)
-               else plotOutput(id, click = click, height = "360px")
-    box(title = titulo, width = 6, status = "primary", solidHeader = TRUE,
+    grafica <- if (hover) grafica_con_hover(id, "250px", click)
+               else plotOutput(id, click = click, height = "250px")
+    box(title = tagList(
+          titulo,
+          tags$button(
+            type = "button", class = "btn btn-box-tool btn-maximizar-grafica",
+            title = "Ver gráfica en pantalla completa",
+            `aria-label` = "Ver gráfica en pantalla completa",
+            tags$i(class = "fa fa-expand")
+          )
+        ),
+        width = 6, status = "primary", solidHeader = TRUE,
         grafica,
         footer = tags$small(pie, style = "color: #777;"))
   }
@@ -697,7 +880,7 @@ datos_slope_continentes <- function(anio_base, anio_objetivo) {
     }
   }
 
-  # Al elegir MPI el año mínimo es el de sus encuestas (2014); se ajusta el slider
+  # Al elegir MPI el año mínimo es el de sus encuestas (2001); se ajusta el slider
   ajustar_slider <- function(session, id, tipo, valor) {
     rng <- if (tipo == "mpi") rango_mpi_mapa else rango_mon_mapa
     updateSliderInput(session, id, min = rng[1], max = rng[2],
@@ -707,20 +890,20 @@ datos_slope_continentes <- function(anio_base, anio_objetivo) {
   # Texto bajo el slider: aclara que el año es un límite
   texto_resumen <- function(d, tipo, anio) {
     n <- sum(!is.na(valor_mapa(d, tipo)))
-    helpText(paste0("Año límite: ", anio, ". Cada país muestra su último dato observado ",
-                    "hasta ese año, que puede ser de un año anterior. ",
+    helpText(paste0("Datos observados hasta ", anio, ". Cada país muestra su observación más reciente ",
+                    "en o antes de ese año. ",
                     n, " países con dato."))
   }
 
   selector_tipo <- function(id) {
     radioButtons(id, label = NULL,
-                 choices = c("Pobreza monetaria" = "mon",
-                             "Pobreza multidimensional" = "mpi"),
+                 choices = c("Pobreza extrema" = "mon",
+                             "Pobreza multidimensional (MPI × 100)" = "mpi"),
                  selected = "mon", inline = TRUE)
   }
 
   selector_anio <- function(id) {
-    sliderInput(id, "Año límite:",
+    sliderInput(id, "Mostrar datos hasta el año:",
                 min = rango_mon_mapa[1], max = rango_mon_mapa[2],
                 value = anio_ultimo_obs, step = 1, sep = "",
                 width = "100%",
@@ -728,14 +911,14 @@ datos_slope_continentes <- function(anio_base, anio_objetivo) {
   }
 
 ui <- dashboardPage(
-  dashboardHeader(title = "Pobreza"),
+  dashboardHeader(title = "Análisis de pobreza"),
   dashboardSidebar(
     sidebarMenu(
-      menuItem("Cuadro de mando",         tabName = "cuadroM",    icon = icon("gauge-high")),
-      menuItem("Pobreza en el mundo",     tabName = "pobreza",    icon = icon("map-location-dot")),
-      menuItem("Análisis por continente", tabName = "continente", icon = icon("earth-americas")),
-      menuItem("Cambio de pobreza",       tabName = "cambio",     icon = icon("arrows-rotate")),
-      menuItem("Pobreza por continente",  tabName = "treeMap",    icon = icon("chart-line"))
+      menuItem("Resumen", tabName = "cuadroM", icon = icon("gauge-high")),
+      menuItem("Pobreza por país", tabName = "continente", icon = icon("earth-americas")),
+      menuItem("Cambio porcentual", tabName = "cambio", icon = icon("arrows-rotate")),
+      menuItem("Cambio por continente", tabName = "slope", icon = icon("chart-line")),
+      menuItem("Indicadores por región", tabName = "treeMap", icon = icon("table-cells-large"))
     )
   ),
   dashboardBody(
@@ -743,6 +926,27 @@ ui <- dashboardPage(
       tags$style(HTML(
         "/* Que los títulos largos de las cajas bajen de renglón en vez de cortarse */
          .box-header .box-title { white-space: normal; line-height: 1.3; }
+         .box-header { position: relative; }
+         .btn-maximizar-grafica {
+           position: absolute; top: 5px; right: 6px; z-index: 2;
+         }
+         .box.grafica-maximizada {
+           position: fixed !important; inset: 10px; z-index: 9999;
+           width: auto; margin: 0; display: flex; flex-direction: column;
+         }
+         .box.grafica-maximizada .box-body {
+           flex: 1 1 auto; min-height: 0; overflow: auto;
+         }
+         .box.grafica-maximizada .shiny-plot-output {
+           height: calc(100vh - 150px) !important;
+         }
+         #tipo_cont .radio-inline {
+           display: inline-flex; align-items: flex-start; padding-left: 0;
+           margin-right: 12px; white-space: normal;
+         }
+         #tipo_cont .radio-inline input[type='radio'] {
+           position: static; margin: 3px 5px 0 0;
+         }
          /* Transición suave del color de los países al cambiar de año o medida
             (más corta que el intervalo de la animación, 800 ms) */
          .leaflet-container path.leaflet-interactive {
@@ -762,6 +966,23 @@ ui <- dashboardPage(
       # Recibe los colores nuevos desde R y se los aplica a los polígonos que
       # ya existen (no los borra), para que la transición CSS se vea completa.
       tags$script(HTML("
+        // Amplía la caja de la gráfica y reajusta su tamaño al maximizar/restaurar.
+        document.addEventListener('click', function(e) {
+          var boton = e.target.closest('.btn-maximizar-grafica');
+          if (!boton) return;
+          e.preventDefault();
+          var caja = boton.closest('.box');
+          if (!caja) return;
+          var ampliada = caja.classList.toggle('grafica-maximizada');
+          var icono = boton.querySelector('i');
+          if (icono) {
+            icono.classList.toggle('fa-expand', !ampliada);
+            icono.classList.toggle('fa-compress', ampliada);
+          }
+          boton.title = ampliada ? 'Restaurar tamaño de gráfica' : 'Ver gráfica en pantalla completa';
+          boton.setAttribute('aria-label', boton.title);
+          setTimeout(function() { window.dispatchEvent(new Event('resize')); }, 300);
+        });
         Shiny.addCustomMessageHandler('recolorear', function(m) {
           var w = HTMLWidgets.find('#' + m.id);
           if (!w || !w.getMap()) return;
@@ -770,7 +991,12 @@ ui <- dashboardPage(
             var capa = capas.getLayer('shape', m.ids[i]);
             if (!capa) continue;
             capa.setStyle({ fillColor: m.colores[i], fillOpacity: m.opacidades[i] });
-            if (capa.getTooltip()) capa.setTooltipContent(m.etiquetas[i]);
+            if (capa.getTooltip()) {
+              var abierta = capa.isTooltipOpen && capa.isTooltipOpen();
+              if (abierta) capa.closeTooltip();
+              capa.setTooltipContent(m.etiquetas[i]);
+              if (abierta) capa.openTooltip();
+            }
           }
         });
       "))
@@ -786,52 +1012,37 @@ ui <- dashboardPage(
           caja_cm(tit_mpi, "cm_mpi", click = "clic_cm_mpi", hover = TRUE)
         )
       ),
-      tabItem("pobreza",
-        fluidRow(
-          box(title = "Pobreza por país: último dato observado hasta el año elegido",
-              width = 6, status = "primary", solidHeader = TRUE,
-              selector_tipo("tipo_pobreza"),
-              selector_anio("anio_mapa"),
-              uiOutput("resumen_mapa"),
-              leafletOutput("mapa", height = 440),
-              footer = tags$small("Fuente: Our World in Data. Haz clic en un país para acercarte, ver su ficha y resaltarlo en la gráfica.",
-                                  style = "color: #777;")),
-          box(title = "Pobreza extrema vs pobreza multidimensional",
-              width = 6, status = "primary", solidHeader = TRUE,
-              grafica_con_hover("grafica", 640, "clic_grafica"))
-        )
-      ),
       tabItem("continente",
         fluidRow(
           box(width = 12, status = "primary",
-            column(4, selectInput("continente", "Continente:",
-                                  choices = continentes, selected = "Africa")),
-            column(3, tags$label("Medida del mapa:"), selector_tipo("tipo_cont")),
+            column(4, selectInput("continente", "Ámbito geográfico:",
+                                  choices = continentes, selected = "World")),
+            column(3, tags$label("Medida representada en el mapa:"), selector_tipo("tipo_cont")),
             column(5, selector_anio("anio_cont")),
             column(12, uiOutput("resumen_cont"))
           )
         ),
         fluidRow(
-          box(title = "Mapa del continente",
+          box(title = textOutput("titulo_mapa_cont", inline = TRUE),
               width = 6, status = "primary", solidHeader = TRUE,
-              leafletOutput("mapa_cont", height = 560),
+              leafletOutput("mapa_cont", height = 450),
               footer = tags$small("Haz clic en un país para acercarte, ver su ficha y resaltarlo en la gráfica.",
                                   style = "color: #777;")),
-          box(title = "Pobreza monetaria vs multidimensional en el continente",
+          box(title = textOutput("titulo_grafica_cont", inline = TRUE),
               width = 6, status = "primary", solidHeader = TRUE,
-              grafica_con_hover("grafica_cont", 560, "clic_grafica_cont"),
+              grafica_con_hover("grafica_cont", 450, "clic_grafica_cont"),
               footer = tags$small(
-                "La regresión usa solo los países del continente con las dos medidas. ",
+                "La regresión usa solo los países de la región elegida con las dos medidas. ",
                 "Cada indicador es el último dato observado hasta el año límite, y los dos ",
                 "pueden venir de años distintos para un mismo país. La recta describe una ",
-                "asociación, no una relación causal.",
+                "asociación, no una relación causal. Fuente: Our World in Data.",
                 style = "color: #777;"))
         )
       ),
       tabItem("cambio",
         fluidRow(
           box(width = 12, status = "primary", solidHeader = TRUE,
-            column(3, selectInput("tipo_cambio", "Medida de pobreza:",
+            column(3, selectInput("tipo_cambio", "Medida del cambio:",
                                   choices = c("Pobreza extrema" = "mon",
                                               "Pobreza multidimensional (MPI)" = "mpi"))),
             column(3, selectInput("anio_base_cambio", "Año base:", choices = NULL)),
@@ -840,14 +1051,14 @@ ui <- dashboardPage(
           )
         ),
         fluidRow(
-          box(title = "Cambio porcentual de pobreza por país", width = 12,
+          box(title = "Cambio porcentual por país", width = 12,
               status = "primary", solidHeader = TRUE,
-              leafletOutput("mapa_cambio", height = 620),
-              footer = tags$small("Verde = disminución; rojo = aumento. Los popups muestran los años observados usados para cada país. Sin dato calculable se muestra en gris.",
+              leafletOutput("mapa_cambio", height = 500),
+              footer = tags$small("Azul = disminución; rojo = aumento. Los popups muestran los años observados usados para cada país. Sin dato calculable se muestra en gris.",
                                   style = "color: #777;"))
         )
       ),
-      tabItem("treeMap",
+      tabItem("slope",
         fluidRow(
           box(width = 12, status = "primary", solidHeader = TRUE,
             column(6, selectInput("anio_base_slope", "Año base:",
@@ -859,12 +1070,29 @@ ui <- dashboardPage(
           )
         ),
         fluidRow(
-          box(title = "Cambio en la media de pobreza de cada continente", width = 12,
+          box(title = "Cambio en la media de pobreza extrema", width = 12,
               status = "primary", solidHeader = TRUE,
               uiOutput("nota_slope"),
-              plotOutput("grafica_slope", height = 620),
+              plotOutput("grafica_slope", height = 500),
               footer = tags$small("Cada país pesa lo mismo en la media. Se usa el dato observado más cercano al año elegido; si empatan, se toma el anterior. La comparación se muestra cuando ambos años tienen datos para al menos la mitad de los países del continente.",
                                   style = "color: #777;"))
+        )
+      ),
+      tabItem("treeMap",
+        fluidRow(
+          box(width = 12, status = "primary", solidHeader = TRUE,
+            column(6, selectInput("color_tree", "Indicador de color:",
+                                    c("Pobreza extrema y PIB per cápita (2018)" = "extrema",
+                                      "Pobreza multidimensional y carencias en salud" = "salud",
+                                      "Pobreza multidimensional y carencias en educación" = "educacion",
+                                      "Pobreza multidimensional y carencias en nivel de vida" = "vida"))),
+            column(6, uiOutput("nota_tree"))
+          )
+        ),
+        fluidRow(
+          box(title = "Distribución por país y región", width = 12,
+              status = "primary", solidHeader = TRUE,
+              plotOutput("tree", height = 500))
         )
       )
     )
@@ -912,89 +1140,35 @@ server <- function(input, output, session) {
     texto_tooltip(p$name_en, p$pobreza_mon, p$anio_mon, p$pobreza_mpi / 100, p$anio_mpi)
   }
 
-  # ---- Pobreza en el mundo ----
-  # Valores vigentes en el año elegido (se recalcula al mover el slider)
-  datos_sel <- reactive({
-    req(input$anio_mapa)
-    datos_anio(input$anio_mapa)
-  })
+  # ---- Mundo y continentes ----
+  # "World" muestra todos los países; un continente filtra a sus países
+  es_mundo <- reactive(identical(input$continente, "World"))
 
-  # Países con las dos medidas en ese año (alimenta la gráfica de dispersión)
-  base_corr_sel <- reactive({
-    datos_sel() |>
-      st_drop_geometry() |>
-      filter(!is.na(pobreza_mon), !is.na(pobreza_mpi))
-  })
-
-  # Se dibuja una sola vez; los cambios de año o medida llegan por leafletProxy
-  output$mapa <- renderLeaflet({
-    mapa_base() |>
-      agregar_capa(isolate(datos_sel()), isolate(input$tipo_pobreza))
-  })
-
-  # El MPI solo tiene encuestas desde 2014: ajusta el rango del slider
-  observeEvent(input$tipo_pobreza, {
-    ajustar_slider(session, "anio_mapa", input$tipo_pobreza, input$anio_mapa)
-  }, ignoreInit = TRUE)
-
-  # Al cambiar el año o la medida solo se recolorean los países (con transición)
-  observeEvent(list(datos_sel(), input$tipo_pobreza), {
-    recolorear("mapa", datos_sel(), input$tipo_pobreza)
-    leafletProxy("mapa") |> clearPopups()   # la ficha abierta tendría datos de otro año
-  }, ignoreInit = TRUE)
-
-  # La leyenda solo cambia cuando cambia la medida
-  observeEvent(input$tipo_pobreza, {
-    leafletProxy("mapa") |>
-      clearControls() |>
-      leyenda_mapa(input$tipo_pobreza)
-  }, ignoreInit = TRUE)
-
-  output$resumen_mapa <- renderUI(
-    texto_resumen(datos_sel(), input$tipo_pobreza, input$anio_mapa))
-
-  # País seleccionado (código ISO). El clic en el mapa y en la gráfica pasan
-  # por la misma función, así las dos vistas nunca quedan inconsistentes.
-  pais_sel <- reactiveVal(NULL)
-
-  seleccionar_mundo <- function(codigo) {
-    pais_sel(codigo)
-    leafletProxy("mapa") |> zoom_pais(codigo, datos_sel())
-  }
-
-  observeEvent(input$mapa_shape_click, {
-    req(input$mapa_shape_click$id)
-    seleccionar_mundo(input$mapa_shape_click$id)
-  })
-
-  observeEvent(input$clic_grafica, {
-    punto <- nearPoints(base_corr_sel(), input$clic_grafica,
-                        xvar = "pobreza_mon", yvar = "pobreza_mpi",
-                        threshold = 10, maxpoints = 1)
-    if (nrow(punto) == 1) seleccionar_mundo(punto$adm0_a3)
-  })
-
-  output$grafica <- renderPlot(
-    grafica_correlacion(pais_sel(), base_corr_sel(), input$anio_mapa, lim_x, lim_y),
-    res = 96)
-
-  output$grafica_tip <- renderUI(
-    tooltip_punto(input$grafica_hover, base_corr_sel(),
-                  "pobreza_mon", "pobreza_mpi", texto_corr))
-
-  # ---- Análisis por continente ----
-  # Mismo cálculo que el mapa mundial, filtrado a los países del continente
   datos_cont <- reactive({
     req(input$anio_cont, input$continente)
     d <- datos_anio(input$anio_cont)
-    d[d$continent == input$continente, ]
+    if (es_mundo()) d else d[d$continent == input$continente, ]
   })
+
+  nombre_region <- reactive(names(continentes)[continentes == input$continente])
+
+  output$titulo_mapa_cont <- renderText({
+    req(input$tipo_cont, input$continente)
+    medida <- if (input$tipo_cont == "mon") "pobreza extrema" else "MPI"
+    ambito <- if (es_mundo()) "mundo" else nombre_region()
+    paste(medida, "por país —", ambito)
+  })
+
+  output$titulo_grafica_cont <- renderText(
+    if (es_mundo()) "Pobreza extrema y MPI — mundo"
+    else paste("Pobreza extrema y MPI —", nombre_region()))
 
   # La regresión se calcula SOLO con estos países
   base_cont <- reactive({
     datos_cont() |>
       st_drop_geometry() |>
-      filter(!is.na(pobreza_mon), !is.na(pobreza_mpi))
+      filter(!is.na(pobreza_mon), !is.na(pobreza_mpi)) |>
+      mutate(mpi = pobreza_mpi / 100)
   })
 
   pais_cont <- reactiveVal(NULL)
@@ -1015,7 +1189,8 @@ server <- function(input, output, session) {
       clearGroup("paises") |>
       clearControls() |>
       agregar_capa(datos_cont(), input$tipo_cont) |>
-      flyToBounds(e[["lng1"]], e[["lat1"]], e[["lng2"]], e[["lat2"]])
+      (\(m) if (is.null(e)) flyTo(m, lng = 0, lat = 20, zoom = 2)
+             else flyToBounds(m, e[["lng1"]], e[["lat1"]], e[["lng2"]], e[["lat2"]]))()
   }, ignoreInit = TRUE)
 
   observeEvent(input$tipo_cont, {
@@ -1047,20 +1222,25 @@ server <- function(input, output, session) {
 
   observeEvent(input$clic_grafica_cont, {
     punto <- nearPoints(base_cont(), input$clic_grafica_cont,
-                        xvar = "pobreza_mon", yvar = "pobreza_mpi",
+                        xvar = "mpi", yvar = "pobreza_mon",
                         threshold = 10, maxpoints = 1)
     if (nrow(punto) == 1) seleccionar_cont(punto$adm0_a3)
   })
 
-  # Ejes calculados con los países del continente (sin límites fijos)
+  # Mundo: ejes fijos para que la gráfica no "salte" al cambiar de año.
+  # Continente: ejes calculados con sus países.
   output$grafica_cont <- renderPlot(
-    grafica_correlacion(pais_cont(), base_cont(), input$anio_cont,
-                        ambito = names(continentes)[continentes == input$continente]),
+    if (es_mundo()) {
+      grafica_correlacion(pais_cont(), base_cont(), input$anio_cont, lim_x, lim_y)
+    } else {
+      grafica_correlacion(pais_cont(), base_cont(), input$anio_cont,
+                          ambito = nombre_region())
+    },
     res = 96)
 
   output$grafica_cont_tip <- renderUI(
     tooltip_punto(input$grafica_cont_hover, base_cont(),
-                  "pobreza_mon", "pobreza_mpi", texto_corr))
+                  "mpi", "pobreza_mon", texto_corr))
 
   anos_cambio <- reactive({
     req(input$tipo_cambio)
@@ -1085,25 +1265,35 @@ server <- function(input, output, session) {
   })
 
   paleta_cambio_sel <- reactive({
-    colorFactor(
-      palette = c("#2166ac", "#67a9cf", "#f7f7f7",
-                  "#ef8a62", "#d6604d", "#b2182b"),
-      levels = clases_cambio, na.color = gris_na
-    )
+    req(input$tipo_cambio)
+    if (input$tipo_cambio == "mpi") {
+      # azules = reducción (más oscuro, más reducción); rojo = aumento
+      colorFactor(
+        palette = c("#08306b", "#2171b5", "#6baed6", "#c6dbef", "#d6604d"),
+        levels = clases_cambio_mpi, na.color = gris_na
+      )
+    } else {
+      colorFactor(
+        palette = c("#2166ac", "#67a9cf", "#f7f7f7",
+                    "#ef8a62", "#d6604d", "#b2182b"),
+        levels = clases_cambio, na.color = gris_na
+      )
+    }
   })
 
   output$mapa_cambio <- renderLeaflet({
     d <- isolate(cambio_sel())
     pal <- isolate(paleta_cambio_sel())
+    tipo <- isolate(input$tipo_cambio)
     mapa_base() |>
       addPolygons(data = d, group = "cambio", layerId = ~adm0_a3,
-                  fillColor = pal(clasificar_cambio(d$cambio)), fillOpacity = ifelse(is.na(d$cambio), 0.45, 0.9),
+                  fillColor = pal(clasificar_cambio(d$cambio, tipo)), fillOpacity = ifelse(is.na(d$cambio), 0.45, 0.9),
                   color = "white", weight = 0.5, opacity = 1,
                   label = lapply(sprintf("%s: %s", d$name_en,
                     ifelse(is.na(d$cambio), "sin cambio calculable",
                            paste0(round(d$cambio, 1), "%"))), htmltools::HTML),
                   highlight = resaltado) |>
-      addLegend(colors = unname(pal(clases_cambio)), labels = clases_cambio,
+      addLegend(colors = unname(pal(clases_de(tipo))), labels = clases_de(tipo),
                 title = "Cambio porcentual", na.label = "Sin dato calculable",
                 position = "bottomright")
   })
@@ -1112,9 +1302,10 @@ server <- function(input, output, session) {
     req(input$anio_base_cambio, input$anio_obj_cambio)
     d <- cambio_sel()
     pal <- paleta_cambio_sel()
+    tipo <- input$tipo_cambio
     session$sendCustomMessage("recolorear", list(
       id = "mapa_cambio", ids = as.character(d$adm0_a3),
-      colores = unname(pal(clasificar_cambio(d$cambio))),
+      colores = unname(pal(clasificar_cambio(d$cambio, tipo))),
       opacidades = ifelse(is.na(d$cambio), 0.45, 0.9),
       etiquetas = vapply(sprintf("%s: %s", d$name_en,
         ifelse(is.na(d$cambio), "sin cambio calculable",
@@ -1123,7 +1314,7 @@ server <- function(input, output, session) {
     leafletProxy("mapa_cambio") |>
       clearPopups() |>
       clearControls() |>
-      addLegend(colors = unname(pal(clases_cambio)), labels = clases_cambio,
+      addLegend(colors = unname(pal(clases_de(tipo))), labels = clases_de(tipo),
                 title = "Cambio porcentual", na.label = "Sin dato calculable",
                 position = "bottomright")
   }, ignoreInit = TRUE)
@@ -1142,9 +1333,13 @@ server <- function(input, output, session) {
 
   output$nota_cambio <- renderUI({
     req(input$tipo_cambio)
-    helpText(if (input$tipo_cambio == "mon")
-      paste0("Cambio porcentual de pobreza extrema. Rango: ", rango_mon_cambio[1], "–", rango_mon_cambio[2], ".")
-      else paste0("Cambio porcentual del MPI (× 100). Rango: ", rango_mpi_cambio[1], "–", rango_mpi_cambio[2], "."))
+    r <- if (input$tipo_cambio == "mon") rango_mon_cambio else rango_mpi_cambio
+    medida <- if (input$tipo_cambio == "mon") "pobreza extrema" else "MPI × 100"
+    helpText(paste0(
+      "Rango completo seleccionable para ambos años: ", r[1], "–", r[2], ". ",
+      "Se compara ", medida, " usando el dato observado más cercano a cada año elegido; ",
+      "si hay empate, se toma el año anterior"
+    ))
   })
 
   # ---- Comparación de medias continentales ----
@@ -1186,23 +1381,42 @@ server <- function(input, output, session) {
       mutate(anio = factor(anio, levels = c(as.character(anio_base), as.character(anio_obj))),
              posicion = as.integer(anio))
 
+    # Separa verticalmente las etiquetas que quedarían encimadas (p. ej. Asia y
+    # Sudamérica); el punto sigue en su valor real, solo se mueve el texto.
+    separar_etiquetas <- function(y, espacio) {
+      o <- order(y)
+      ys <- y[o]
+      if (length(ys) > 1) {
+        for (i in seq_along(ys)[-1]) ys[i] <- max(ys[i], ys[i - 1] + espacio)
+        # recentra el grupo para que las etiquetas no se vayan solo hacia arriba
+        ys <- ys - (mean(ys) - mean(y[o]))
+      }
+      y_sep <- numeric(length(y))
+      y_sep[o] <- ys
+      y_sep
+    }
+    espacio_etiquetas <- 0.05 * max(diff(range(datos_grafica$media)), 1)
+
     datos_grafica <- datos_grafica |>
-      mutate(etiqueta = paste0(continente, " · ", formatC(media, format = "f", digits = 1), "%"))
+      mutate(etiqueta = paste0(continente, " · ", formatC(media, format = "f", digits = 1), "%")) |>
+      group_by(posicion) |>
+      mutate(y_etiqueta = separar_etiquetas(media, espacio_etiquetas)) |>
+      ungroup()
 
     ggplot(datos_grafica,
            aes(x = posicion, y = media, group = continente, color = continente)) +
       geom_line(linewidth = 0.9) +
       geom_point(size = 2.4) +
       geom_text(data = filter(datos_grafica, posicion == 1),
-                aes(label = etiqueta), hjust = 1.05, nudge_x = -0.05,
-                show.legend = FALSE, check_overlap = TRUE) +
+                aes(y = y_etiqueta, label = etiqueta), hjust = 1.05, nudge_x = -0.05,
+                show.legend = FALSE) +
       geom_text(data = filter(datos_grafica, posicion == 2),
-                aes(label = etiqueta), hjust = -0.05, nudge_x = 0.05,
-                show.legend = FALSE, check_overlap = TRUE) +
+                aes(y = y_etiqueta, label = etiqueta), hjust = -0.05, nudge_x = 0.05,
+                show.legend = FALSE) +
       scale_x_continuous(breaks = c(1, 2),
                          labels = c(as.character(anio_base), as.character(anio_obj)),
                          limits = c(0.45, 2.55)) +
-      labs(title = "Media continental de pobreza extrema",
+      labs(title = "Media de pobreza extrema por continente",
            subtitle = paste("Años seleccionados:", anio_base, "y", anio_obj),
            x = NULL, y = "Media entre países", color = NULL,
            caption = "Media simple entre países; los datos pueden proceder de años observados cercanos.") +
@@ -1210,8 +1424,21 @@ server <- function(input, output, session) {
       theme(legend.position = "none", panel.grid.minor = element_blank(),
             axis.text.x = element_text(face = "bold"))
   }, res = 96)
+
+  # ---- Treemap ----
+  output$tree <- renderPlot(graficar_treemap(input$color_tree), res = 96)
+
+  output$nota_tree <- renderUI({
+    texto <- switch(input$color_tree,
+      extrema   = "Área: porcentaje de la población en pobreza extrema (2018). Color: PIB per cápita (USD, escala logarítmica); tono oscuro = menor PIB per cápita.",
+      salud     = "Área: índice MPI (0 a 1). Color: promedio de población con carencia en nutrición y mortalidad infantil.",
+      educacion = "Área: índice MPI (0 a 1). Color: promedio de población con carencia en asistencia escolar y años de escolaridad.",
+      vida      = "Área: índice MPI (0 a 1). Color: promedio de población con carencia en combustible, saneamiento, agua, electricidad, vivienda y bienes.")
+    helpText(texto)
+  })
 }
 
 shinyApp(ui, server)
 ```
  
+
