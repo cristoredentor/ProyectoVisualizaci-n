@@ -1250,7 +1250,7 @@ server <- function(input, output, session) {
 
   observeEvent(input$tipo_cambio, {
     anos <- anos_cambio()
-    base_actual <- if (is.null(input$anio_base_cambio)) max(anos) - 10 else as.integer(input$anio_base_cambio)
+    base_actual <- if (is.null(input$anio_base_cambio)) min(anos) else as.integer(input$anio_base_cambio)
     obj_actual <- if (is.null(input$anio_obj_cambio)) max(anos) else as.integer(input$anio_obj_cambio)
     updateSelectInput(session, "anio_base_cambio", choices = anos,
                       selected = if (base_actual %in% anos) base_actual else min(anos))
