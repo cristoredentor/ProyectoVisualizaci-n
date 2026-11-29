@@ -155,7 +155,7 @@ fuente_pip <- "Fuente: Elaboración propia con datos de Banco Mundial PIP, proce
 
 # Títulos de las cajas: se calculan con los mismos datos que dibujan las gráficas
 pct_baja <- round(100 * mean(ultimo$pobreza < 10))
-tit_hist <- "Conteo de porcentaje de países en pobreza extrema"
+tit_hist <- "Distribución de países según su último nivel de pobreza extrema registrado"
 
 reg_max <- ultimo |>
   group_by(region) |>
@@ -383,14 +383,16 @@ datos_cambio <- function(tipo, anio_base, anio_objetivo) {
                             NA_real_),
            popup_cambio = sprintf(
              paste0("<b>%s</b><br/>%s<br/>Año base: %s (%s)<br/>",
-                    "Año objetivo: %s (%s)<br/>Cambio: %s"),
+                    "Año objetivo: %s (%s)<br/>Cambio relativo: %s<br/>Clase de color: %s"),
              name_en,
              ifelse(tipo == "mon", "Pobreza extrema", "MPI × 100"),
              ifelse(is.na(valor_base), "sin dato", paste0(round(valor_base, 2), "%")),
              ifelse(is.na(anio_base_real), "—", anio_base_real),
              ifelse(is.na(valor_objetivo), "sin dato", paste0(round(valor_objetivo, 2), "%")),
              ifelse(is.na(anio_objetivo_real), "—", anio_objetivo_real),
-             ifelse(is.na(cambio), "no calculable", paste0(round(cambio, 1), "%")))
+             ifelse(is.na(cambio), "no calculable", paste0(round(cambio, 1), "%")),
+             ifelse(is.na(cambio), "sin dato calculable",
+                    as.character(clasificar_cambio(cambio, tipo))))
     )
 }
 
@@ -594,8 +596,8 @@ encuadres_cont["World"] <- list(NULL)
 min_paises_reg <- 5
 
 # Ejes fijos del mapa mundial para que la gráfica no "salte" al cambiar de año
-lim_x <- c(0, ceiling(max(serie_mon$valor)))
-lim_y <- c(0, ceiling(max(serie_mpi_mapa$valor)))
+lim_x <- c(0, ceiling(max(serie_mpi_mapa$valor / 100)))
+lim_y <- c(0, ceiling(max(serie_mon$valor)))
 
 # base   = países con las dos medidas vigentes en el año elegido (sin geometría)
 # codigo = país seleccionado (código ISO) o NULL
@@ -605,8 +607,8 @@ grafica_correlacion <- function(codigo, base, anio, lim_x = NULL, lim_y = NULL,
   sel <- if (is.null(codigo)) base[0, ] else filter(base, adm0_a3 == codigo)
   n <- nrow(base)
 
-  if (is.null(lim_x)) lim_x <- c(0, max(5, 1.08 * max(base$pobreza_mon, 0)))
-  if (is.null(lim_y)) lim_y <- c(0, max(5, 1.08 * max(base$pobreza_mpi, 0)))
+  if (is.null(lim_x)) lim_x <- c(0, max(0.05, 1.08 * max(base$mpi, 0)))
+  if (is.null(lim_y)) lim_y <- c(0, max(5, 1.08 * max(base$pobreza_mon, 0)))
 
   subtitulo <-
     if (n == 0) {
@@ -627,7 +629,7 @@ grafica_correlacion <- function(codigo, base, anio, lim_x = NULL, lim_y = NULL,
     sprintf("r = %.2f\n", cor(base$pobreza_mon, base$pobreza_mpi))
   } else ""
 
-  p <- ggplot(base, aes(x = pobreza_mon, y = pobreza_mpi))
+  p <- ggplot(base, aes(x = mpi, y = pobreza_mon))
 
   if (n >= min_paises_reg) {
     p <- p + geom_smooth(method = "lm", formula = y ~ x, se = TRUE,
@@ -646,8 +648,8 @@ grafica_correlacion <- function(codigo, base, anio, lim_x = NULL, lim_y = NULL,
                fontface = "bold", vjust = -0.9, linewidth = 0, alpha = 0.85) +
     coord_cartesian(xlim = lim_x, ylim = lim_y, clip = "off") +
     labs(subtitle = subtitulo,
-         x = "% de la población en pobreza extrema",
-         y = "Índice de pobreza multidimensional (%)",
+         x = "Índice de Pobreza Multidimensional (0 a 1)",
+         y = "% de la población en pobreza extrema",
          caption = sub("\n$", "", nota_r)) +
     theme_minimal(base_size = 14) +
     theme(plot.subtitle = element_text(color = "grey30"),
@@ -775,9 +777,12 @@ tm_mf <- mpi_ultima_raw |>
   inner_join(dep_dim, by = c("Code", "Year")) |>
   filter(pobreza > 0)
 
-titulos_dim <- c(salud     = "salud (nutrición y mortalidad infantil)",
-                 educacion = "educación (asistencia y años de escolaridad)",
-                 vida      = "nivel de vida (combustible, saneamiento, agua,\nelectricidad, vivienda y bienes)")
+nombres_dim <- c(salud = "salud", educacion = "educación", vida = "nivel de vida")
+indicadores_dim <- c(
+  salud = "nutrición y mortalidad infantil",
+  educacion = "asistencia escolar y años de escolaridad",
+  vida = "combustible, saneamiento, agua, electricidad, vivienda y bienes"
+)
 
 # Capas comunes a los dos treemaps
 capas_treemap <- list(
@@ -807,8 +812,9 @@ graficar_treemap <- function(tipo) {
       scale_fill_viridis_c(option = "viridis", trans = "log10",
                            labels = scales::label_dollar(),
                            name = "PIB per cápita (USD, escala log)") +
-      labs(title = "Pobreza extrema por región en 2018, coloreada por PIB per cápita",
-           caption = "Tamaño: % de la población en pobreza extrema ($3 al día).\nFuente: Elaboración propia con datos de Our World in Data y Natural Earth")
+      labs(title = "Pobreza extrema por región (2018)",
+           subtitle = "Métricas: área = % de la población en pobreza extrema; color = PIB per cápita (USD, escala logarítmica).",
+           caption = "Fuente: Elaboración propia con datos de Our World in Data y Natural Earth")
   } else {
     # tipo es "salud", "educacion" o "vida"
     d <- tm_mf |>
@@ -820,9 +826,11 @@ graficar_treemap <- function(tipo) {
       capas_treemap +
       scale_fill_viridis_c(option = "magma", direction = -1, limits = c(0, 100),
                            name = "% promedio de la población\ncon carencia en la dimensión") +
-      labs(title = paste("Pobreza multidimensional por región, coloreada por carencia en",
-                         titulos_dim[[tipo]]),
-           caption = "Tamaño: índice de pobreza multidimensional (MPI, 0 a 1).\nFuente: Elaboración propia con datos de Our World in Data (OPHI/UNDP)")
+      labs(title = paste("Pobreza multidimensional por región, coloreada por carencias en",
+                         nombres_dim[[tipo]]),
+           subtitle = paste0("Métricas consideradas: ", indicadores_dim[[tipo]],
+                             ". Área: índice MPI (0 a 1). Color: promedio de población con carencia en esa dimensión."),
+           caption = "Fuente: Elaboración propia con datos de Our World in Data (OPHI/UNDP)")
   }
 }
 ```
@@ -1108,7 +1116,8 @@ server <- function(input, output, session) {
   base_cont <- reactive({
     datos_cont() |>
       st_drop_geometry() |>
-      filter(!is.na(pobreza_mon), !is.na(pobreza_mpi))
+      filter(!is.na(pobreza_mon), !is.na(pobreza_mpi)) |>
+      mutate(mpi = pobreza_mpi / 100)
   })
 
   pais_cont <- reactiveVal(NULL)
@@ -1162,7 +1171,7 @@ server <- function(input, output, session) {
 
   observeEvent(input$clic_grafica_cont, {
     punto <- nearPoints(base_cont(), input$clic_grafica_cont,
-                        xvar = "pobreza_mon", yvar = "pobreza_mpi",
+                        xvar = "mpi", yvar = "pobreza_mon",
                         threshold = 10, maxpoints = 1)
     if (nrow(punto) == 1) seleccionar_cont(punto$adm0_a3)
   })
@@ -1180,7 +1189,7 @@ server <- function(input, output, session) {
 
   output$grafica_cont_tip <- renderUI(
     tooltip_punto(input$grafica_cont_hover, base_cont(),
-                  "pobreza_mon", "pobreza_mpi", texto_corr))
+                  "mpi", "pobreza_mon", texto_corr))
 
   anos_cambio <- reactive({
     req(input$tipo_cambio)
@@ -1273,9 +1282,13 @@ server <- function(input, output, session) {
 
   output$nota_cambio <- renderUI({
     req(input$tipo_cambio)
-    helpText(if (input$tipo_cambio == "mon")
-      paste0("Cambio porcentual de pobreza extrema. Rango: ", rango_mon_cambio[1], "–", rango_mon_cambio[2], ".")
-      else paste0("Cambio porcentual del MPI (× 100). Rango: ", rango_mpi_cambio[1], "–", rango_mpi_cambio[2], "."))
+    r <- if (input$tipo_cambio == "mon") rango_mon_cambio else rango_mpi_cambio
+    medida <- if (input$tipo_cambio == "mon") "pobreza extrema" else "MPI × 100"
+    helpText(paste0(
+      "Rango completo seleccionable para ambos años: ", r[1], "–", r[2], ". ",
+      "Se compara ", medida, " usando el dato observado más cercano a cada año elegido; ",
+      "si hay empate, se toma el año anterior"
+    ))
   })
 
   # ---- Comparación de medias continentales ----
